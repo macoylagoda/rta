@@ -1,0 +1,448 @@
+import React, { useState } from 'react';
+import Papa from 'papaparse';
+import * as XLSX from 'xlsx';
+import { PieChart, Pie, Cell, Legend, Tooltip, ResponsiveContainer } from 'recharts';
+
+// ---------------- Sample (exported) for testing ----------------
+export const SAMPLE_RTA_ROWS = [
+  {
+    'Material ID': 'BV_AKUSAD_080125',
+    'Material Segment': 'BV_AKUSAD_080125_S0105',
+    'Airing Interval': 'Daily',
+    'Publishing Date': '2025-07-28',
+    'CC Upload Date': '2025-07-29',
+    'Channel': 'GMA',
+    'Program': 'Akusada',
+    'BAS Code': 'BV_AKUSAD',
+  },
+  {
+    'Material ID': 'BV_CRUZVS_080125',
+    'Material Segment': 'BV_CRUZVS_080125_S0205',
+    'Airing Interval': 'Daily',
+    'Publishing Date': '2025-07-31',
+    'CC Upload Date': '',
+    'Channel': 'GMA',
+    'Program': 'Cruz vs Cruz',
+    'BAS Code': 'BV_CRUZVS',
+  },
+];
+
+export const SAMPLE_VIZONE_ROWS = [
+  { 'Material ID': 'BV_AKUSAD_080125', 'Airing Date': '2025-08-01' },
+  { 'Material ID': 'BV_CRUZVS_080125', 'Airing Date': '2025-08-01' },
+];
+
+// colors for pie chart
+const COLORS = ['#10B981', '#EF4444'];
+
+// ---------------- Utility helpers ----------------
+const tryParseDate = (value) => {
+  if (!value && value !== 0) return null;
+  // if already a Date
+  if (value instanceof Date) return isNaN(value.getTime()) ? null : value;
+  // numeric (Excel serial) -> convert (assuming 1899-12-30 anchor)
+  if (!isNaN(value) && value !== '') {
+    const num = Number(value);
+    // reasonable guard: treat as excel serial only if > 25000
+    if (num > 2000 && num < 100000) {
+      const excelEpoch = new Date(Date.UTC(1899, 11, 30));
+      const ms = Math.round((num - 0) * 86400000);
+      const d = new Date(excelEpoch.getTime() + ms);
+      return isNaN(d.getTime()) ? null : d;
+    }
+  }
+  // try ISO / locale parse
+  const d = new Date(String(value));
+  return isNaN(d.getTime()) ? null : d;
+};
+
+const daysDiff = (d1, d2) => {
+  if (!d1 || !d2) return null;
+  const a = new Date(d1.getFullYear(), d1.getMonth(), d1.getDate());
+  const b = new Date(d2.getFullYear(), d2.getMonth(), d2.getDate());
+  return Math.floor((a.getTime() - b.getTime()) / (1000 * 60 * 60 * 24));
+};
+
+const getAiringDay = (date) => {
+  if (!date) return '';
+  try {
+    return date.toLocaleDateString('en-US', { weekday: 'long' });
+  } catch (e) {
+    return '';
+  }
+};
+
+const getMaterialIdFromSegmentOrEpisode = (segmentOrEpisode) => {
+  if (!segmentOrEpisode) return '';
+  const s = String(segmentOrEpisode).trim();
+  const parts = s.split('_');
+  if (parts.length >= 3) return parts.slice(0, 3).join('_');
+  return s;
+};
+
+// ---------- Compliance rules (re-implementing Excel formulas) ----------
+const computePublishingCompliance = (airingDate, publishingDate, interval) => {
+  if (!airingDate) return '';
+  if (!publishingDate) return 'No';
+  const diff = daysDiff(airingDate, publishingDate);
+  if (diff === null) return '';
+  if (interval === 'Daily') return diff >= 3 ? 'Yes' : 'No';
+  if (interval === 'Weekly') return diff >= 1 ? 'Yes' : 'No';
+  return '';
+};
+
+const computeCCCompliance = (airingDate, ccDate, interval) => {
+  if (!airingDate) return '';
+  if (!ccDate) return 'No';
+  const diff = daysDiff(airingDate, ccDate);
+  if (diff === null) return '';
+  if (interval === 'Daily') return diff >= 3 ? 'Yes' : 'No';
+  if (interval === 'Weekly') return diff >= 1 ? 'Yes' : 'No';
+  return '';
+};
+
+const computePublishingRemarks = (airingDate, publishingDate, publishingCompliance, interval) => {
+  if (publishingCompliance === 'Yes') return 'Ok';
+  if (publishingCompliance === 'No') {
+    if (!publishingDate) return 'Placeholder only';
+    const diff = daysDiff(airingDate, publishingDate);
+    if (diff === 0) return 'Critical/Same-Day';
+    if (diff < 0) return 'Delayed/Republished';
+    if (interval === 'Daily' && diff <= 3) return 'Below 3 days allowance';
+    if (interval === 'Weekly' && diff <= 1) return 'Below 1 day allowance';
+  }
+  return '';
+};
+
+const computeCCRemarks = (airingDate, ccDate, ccCompliance, interval) => {
+  if (ccCompliance === 'Yes') return 'Ok';
+  if (ccCompliance === 'No') {
+    if (!ccDate) return 'No CC';
+    const diff = daysDiff(airingDate, ccDate);
+    if (diff === 0) return 'Critical/Same-Day';
+    if (diff < 0) return 'Delayed/Reuploaded';
+    if (interval === 'Daily' && diff <= 3) return 'Below 3 days allowance';
+    if (interval === 'Weekly' && diff <= 1) return 'Below 1 day allowance';
+  }
+  return '';
+};
+
+// ---------- Stats helper (exported for unit tests) ----------
+export function computeComplianceStats(data = [], noPublish = []) {
+  const compliant = data.filter((d) => d.publishingCompliance === 'Yes' && d.ccUploadCompliance === 'Yes');
+  const nonCompliant = data.filter((d) => d.publishingCompliance !== 'Yes' || d.ccUploadCompliance !== 'Yes');
+  const stats = [
+    { name: 'Compliant', value: compliant.length },
+    { name: 'Non-Compliant', value: nonCompliant.length + (Array.isArray(noPublish) ? noPublish.length : 0) },
+  ];
+  return { compliant, nonCompliant, stats };
+}
+
+// ---------------- React component ----------------
+export default function ReadyToAirDashboard() {
+  const [data, setData] = useState([]);
+  const [noPublishData, setNoPublishData] = useState([]);
+  const [rtaFile, setRtaFile] = useState(null);
+  const [vizoneFile, setVizoneFile] = useState(null);
+
+  const parseCsvFile = (file) =>
+    new Promise((resolve, reject) => {
+      if (!file) return resolve([]);
+      Papa.parse(file, {
+        header: true,
+        skipEmptyLines: true,
+        complete: (results) => resolve(results.data),
+        error: (err) => reject(err),
+      });
+    });
+
+  const handleFileUpload = (e, type) => {
+    const file = e && e.target && e.target.files && e.target.files[0];
+    if (!file) return;
+    if (type === 'rta') setRtaFile(file);
+    if (type === 'vizone') setVizoneFile(file);
+  };
+
+  const handleProcessFiles = async () => {
+    if (!rtaFile || !vizoneFile) {
+      alert('Please upload both RTA_data.csv and Vizone_Report.csv before processing.');
+      return;
+    }
+
+    try {
+      const [rtaRows, vizoneRows] = await Promise.all([parseCsvFile(rtaFile), parseCsvFile(vizoneFile)]);
+
+      // Build a map for Vizone by possible Material ID keys for faster lookup
+      const vizoneMap = new Map();
+      vizoneRows.forEach((v) => {
+        const keys = [
+          v['Material ID'],
+          v['materialId'],
+          v['Material_ID'],
+          v['material_id'],
+          v['materialEpisode'],
+        ]
+          .filter(Boolean)
+          .map((s) => String(s).trim());
+        keys.forEach((k) => vizoneMap.set(k, v));
+      });
+
+      // Merge RTA rows into the final display structure
+      const merged = rtaRows.map((r) => {
+        const materialEpisode = r['Material ID'] || r['materialEpisode'] || r['Material_ID'] || '';
+        const materialSegment = r['Material Segment'] || r['materialSegment'] || r['Material_Segment'] || '';
+        const materialId = getMaterialIdFromSegmentOrEpisode(materialSegment || materialEpisode);
+
+        const vMatch = vizoneMap.get(materialId) || vizoneMap.get(materialEpisode) || null;
+
+        const airingDate = tryParseDate(vMatch ? (vMatch['Airing Date'] || vMatch['airingDate'] || vMatch['Airing_Date']) : '');
+        const publishingDate = tryParseDate(r['Publishing Date'] || r['publishingDate'] || r['Publishing_Date']);
+        const ccDate = tryParseDate(r['CC Upload Date'] || r['ccUploadDate'] || r['CC_Upload_Date']);
+        const interval = r['Airing Interval'] || r['AiringInterval'] || r['airingInterval'] || r['Interval'] || 'Daily';
+
+        const publishingCompliance = computePublishingCompliance(airingDate, publishingDate, interval);
+        const ccUploadCompliance = computeCCCompliance(airingDate, ccDate, interval);
+
+        return {
+          airingDate: airingDate ? airingDate.toISOString().split('T')[0] : '',
+          airingDay: airingDate ? getAiringDay(airingDate) : '',
+          channel: r['Channel'] || r['channel'] || '',
+          program: r['Program'] || r['program'] || '',
+          basCode: r['BAS Code'] || r['basCode'] || '',
+          materialEpisode,
+          materialSegment,
+          publishingDate: publishingDate ? publishingDate.toISOString().split('T')[0] : '',
+          ccUploadDate: ccDate ? ccDate.toISOString().split('T')[0] : '',
+          airingInterval: interval,
+          publishingCompliance,
+          publishingRemarks: computePublishingRemarks(airingDate, publishingDate, publishingCompliance, interval),
+          ccUploadCompliance,
+          ccRemarks: computeCCRemarks(airingDate, ccDate, ccUploadCompliance, interval),
+        };
+      });
+
+      // No-publish detection: unique material IDs in RTA that aren't present in Vizone
+      const noPublishIds = [];
+      rtaRows.forEach((r) => {
+        const mid = getMaterialIdFromSegmentOrEpisode(r['Material Segment'] || r['materialSegment'] || r['Material_Segment'] || r['Material ID'] || r['materialEpisode'] || '');
+        if (mid && !vizoneMap.has(mid) && !noPublishIds.includes(mid)) noPublishIds.push(mid);
+      });
+      const noPublish = noPublishIds.map((mid) => ({ materialId: mid, status: 'No Publish' }));
+
+      setData(merged);
+      setNoPublishData(noPublish);
+    } catch (err) {
+      console.error('Error processing CSVs:', err);
+      alert('Error processing CSV files — see console for details.');
+    }
+  };
+
+  const handleDownloadExcel = () => {
+    const worksheet1 = XLSX.utils.json_to_sheet(data || []);
+    const worksheet2 = XLSX.utils.json_to_sheet(noPublishData || []);
+    const workbook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(workbook, worksheet1, 'ComplianceData');
+    XLSX.utils.book_append_sheet(workbook, worksheet2, 'NoPublishRecords');
+    XLSX.writeFile(workbook, 'compliance_and_no_publish.xlsx');
+  };
+
+  const getRemarkStyle = (remark) => {
+    if (!remark) return '';
+    if (String(remark).includes('Ok')) return 'font-bold text-black';
+    if (String(remark).includes('Below') || String(remark).includes('Critical')) return 'font-bold text-orange-600';
+    if (String(remark).includes('No CC') || String(remark).includes('No Publish')) return 'font-bold text-red-600';
+    return '';
+  };
+
+  const { compliant, nonCompliant, stats: complianceStats } = computeComplianceStats(data, noPublishData);
+
+  return (
+    <div className="p-6 min-h-screen bg-slate-50 text-slate-800">
+      <header className="mb-6">
+        <h1 className="text-xl font-semibold">READY-TO-AIR CUT-OFF COMPLIANCE DATA</h1>
+        <p className="text-sm text-slate-500">AUGUST 1 TO 31, 2025</p>
+      </header>
+
+      {/* Upload + Process + Download */}
+      <div className="grid grid-cols-1 md:grid-cols-4 gap-4 mb-6">
+        <div className="bg-blue-100 p-4 rounded-xl shadow-md border flex flex-col items-center">
+          <h2 className="text-sm font-medium mb-2">Upload RTA_data.csv</h2>
+          <input type="file" accept=",.csv" onChange={(e) => handleFileUpload(e, 'rta')} />
+        </div>
+
+        <div className="bg-orange-100 p-4 rounded-xl shadow-md border flex flex-col items-center">
+          <h2 className="text-sm font-medium mb-2">Upload Vizone_Report.csv</h2>
+          <input type="file" accept=",.csv" onChange={(e) => handleFileUpload(e, 'vizone')} />
+        </div>
+
+        <div
+          role="button"
+          tabIndex={0}
+          className="bg-indigo-500 hover:bg-indigo-600 text-white p-4 rounded-xl shadow-md border flex flex-col items-center cursor-pointer"
+          onClick={handleProcessFiles}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') handleProcessFiles();
+          }}
+        >
+          <h2 className="text-sm font-medium mb-2">Process Files</h2>
+          <span className="text-xs">Generate Preview</span>
+        </div>
+
+        <div
+          role="button"
+          tabIndex={0}
+          className="bg-green-500 hover:bg-green-600 text-white p-4 rounded-xl shadow-md border flex flex-col items-center cursor-pointer"
+          onClick={handleDownloadExcel}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') handleDownloadExcel();
+          }}
+        >
+          <h2 className="text-sm font-medium mb-2">Download Excel</h2>
+          <span className="text-xs">Compliance + No Publish</span>
+        </div>
+      </div>
+
+      {/* Compliance Table */}
+      <section className="bg-white p-4 rounded-xl shadow-md mb-6">
+        <div className="overflow-x-auto">
+          <table className="w-full text-sm border-collapse">
+            <thead>
+              <tr className="text-left text-xs text-slate-600 border-b">
+                <th className="py-2">Airing Date</th>
+                <th className="py-2">Airing Day</th>
+                <th className="py-2">Channel</th>
+                <th className="py-2">Program</th>
+                <th className="py-2">BAS Code</th>
+                <th className="py-2">Material ID (Episode)</th>
+                <th className="py-2">Material ID (Segment)</th>
+                <th className="py-2">Publishing Date</th>
+                <th className="py-2">CC Upload Date</th>
+                <th className="py-2">Airing Interval</th>
+                <th className="py-2">Publishing Compliance</th>
+                <th className="py-2">Publishing Remarks</th>
+                <th className="py-2">CC Upload Compliance</th>
+                <th className="py-2">CC Upload Remarks</th>
+              </tr>
+            </thead>
+            <tbody>
+              {data && data.length > 0 ? (
+                data.map((row, idx) => (
+                  <tr key={idx} className="border-b">
+                    <td className="py-2 pr-4">{row.airingDate}</td>
+                    <td className="py-2 pr-4">{row.airingDay}</td>
+                    <td className="py-2 pr-4">{row.channel}</td>
+                    <td className="py-2 pr-4 font-medium">{row.program}</td>
+                    <td className="py-2 pr-4">{row.basCode}</td>
+                    <td className="py-2 pr-4">{row.materialEpisode}</td>
+                    <td className="py-2 pr-4">{row.materialSegment}</td>
+                    <td className="py-2 pr-4">{row.publishingDate}</td>
+                    <td className="py-2 pr-4">{row.ccUploadDate}</td>
+                    <td className="py-2 pr-4">{row.airingInterval}</td>
+                    <td className="py-2 pr-4">{row.publishingCompliance}</td>
+                    <td className={`py-2 pr-4 ${getRemarkStyle(row.publishingRemarks)}`}>{row.publishingRemarks}</td>
+                    <td className="py-2 pr-4">{row.ccUploadCompliance}</td>
+                    <td className={`py-2 pr-4 ${getRemarkStyle(row.ccRemarks)}`}>{row.ccRemarks}</td>
+                  </tr>
+                ))
+              ) : (
+                <tr>
+                  <td colSpan={14} className="py-4 text-center text-slate-500">
+                    No preview available. Upload files and click "Process Files" to generate a preview.
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      {/* No Publish Table */}
+      <section className="bg-yellow-50 p-4 rounded-xl shadow-md border border-yellow-300 mb-6">
+        <h2 className="text-lg font-medium mb-3">No Publish Records</h2>
+        <div className="overflow-x-auto">
+          <table className="w-full text-sm border-collapse">
+            <thead>
+              <tr className="text-left text-xs text-slate-600 border-b">
+                <th className="py-2">Material ID</th>
+                <th className="py-2">Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              {noPublishData && noPublishData.length > 0 ? (
+                noPublishData.map((row, idx) => (
+                  <tr key={idx} className="border-b">
+                    <td className="py-2 pr-4">{row.materialId}</td>
+                    <td className={`py-2 pr-4 ${getRemarkStyle(row.status)}`}>{row.status}</td>
+                  </tr>
+                ))
+              ) : (
+                <tr>
+                  <td colSpan={2} className="py-4 text-center text-slate-500">
+                    No "No Publish" records.
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      {/* Compliance Summary */}
+      <section className="bg-white p-4 rounded-xl shadow-md">
+        <h2 className="text-lg font-medium mb-3">Compliance Summary</h2>
+
+        <div className="h-64 mb-6">
+          <ResponsiveContainer>
+            <PieChart>
+              <Pie
+                data={complianceStats}
+                dataKey="value"
+                nameKey="name"
+                cx="50%"
+                cy="50%"
+                outerRadius={80}
+                label={({ name, value }) => `${name}: ${value}`}
+              >
+                {complianceStats.map((entry, index) => (
+                  <Cell key={`cell-${index}`} fill={COLORS[index % COLORS.length]} />
+                ))}
+              </Pie>
+              <Tooltip />
+              <Legend />
+            </PieChart>
+          </ResponsiveContainer>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+          <div>
+            <h3 className="font-semibold mb-2">Compliant Material IDs</h3>
+            <ul className="list-disc list-inside text-sm">
+              {compliant && compliant.length > 0 ? (
+                compliant.map((row, idx) => <li key={idx}>{row.materialEpisode || '—'}</li>)
+              ) : (
+                <li className="text-slate-500">None</li>
+              )}
+            </ul>
+          </div>
+
+          <div>
+            <h3 className="font-semibold mb-2">Non-Compliant Material IDs</h3>
+            <ul className="list-disc list-inside text-sm text-red-600">
+              {nonCompliant && nonCompliant.length > 0 ? (
+                nonCompliant.map((row, idx) => <li key={idx}>{row.materialEpisode || '—'}</li>)
+              ) : (
+                <li className="text-slate-500">None</li>
+              )}
+
+              {noPublishData && noPublishData.length > 0 && (
+                noPublishData.map((row, idx) => (
+                  <li key={`np-${idx}`}>{row.materialId} ({row.status})</li>
+                ))
+              )}
+            </ul>
+          </div>
+        </div>
+      </section>
+    </div>
+  );
+}
